@@ -55,7 +55,7 @@ interface JikanItem<T> {
  * ---------------------------------------------------------------- */
 
 const MIN_GAP_MS = 400; // ~2.5 req/s, under Jikan's 3/s limit
-const MAX_RETRIES = 3;
+const MAX_RETRIES = 1;
 const CACHE_TTL_MS = 1000 * 60 * 10;
 const MAX_CACHE_ENTRIES = 200;
 
@@ -109,7 +109,7 @@ function schedule<T>(task: () => Promise<T>): Promise<T> {
 }
 
 /** Fail fast when Jikan/MAL is unreachable so the AniList fallback kicks in. */
-const FETCH_TIMEOUT_MS = 8000;
+const FETCH_TIMEOUT_MS = 4000;
 
 function fetchWithTimeout(url: string): Promise<Response> {
   const controller = new AbortController();
@@ -122,6 +122,10 @@ function fetchWithTimeout(url: string): Promise<Response> {
 async function fetchWithRetry(url: string): Promise<Response> {
   let lastErr: unknown;
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    if (Date.now() < jikanDownUntil) {
+      lastErr = new Error("Jikan unavailable");
+      break;
+    }
     try {
       const res = await schedule(() => fetchWithTimeout(url));
       if (res.ok) return res;
@@ -131,8 +135,8 @@ async function fetchWithRetry(url: string): Promise<Response> {
         const retryAfter = Number(res.headers.get("retry-after"));
         const backoff =
           Number.isFinite(retryAfter) && retryAfter > 0
-            ? retryAfter * 1000
-            : Math.min(500 * 2 ** attempt, 4000) + Math.random() * 250;
+            ? Math.min(retryAfter * 1000, 2500)
+            : Math.min(500 * 2 ** attempt, 2000) + Math.random() * 150;
         if (attempt < MAX_RETRIES) {
           await sleep(backoff);
           continue;
@@ -141,8 +145,10 @@ async function fetchWithRetry(url: string): Promise<Response> {
       throw new Error(`Jikan ${res.status}`);
     } catch (e) {
       lastErr = e;
-      if (attempt >= MAX_RETRIES) break;
-      await sleep(Math.min(500 * 2 ** attempt, 4000));
+      const retryableStatus =
+        e instanceof Error && /^Jikan (?:429|5\d\d)$/.test(e.message);
+      if (!retryableStatus || attempt >= MAX_RETRIES) break;
+      await sleep(Math.min(500 * 2 ** attempt, 2000) + Math.random() * 150);
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error("Jikan request failed");
